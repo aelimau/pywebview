@@ -509,6 +509,14 @@ class _MONITORINFO(ctypes.Structure):
     ]
 
 
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    # https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-nccalcsize_params
+    _fields_ = [
+        ('rgrc', wintypes.RECT * 3),
+        ('lppos', ctypes.c_void_p),
+    ]
+
+
 if ctypes.sizeof(ctypes.c_void_p) == 8:
     _get_window_long = _frame32.GetWindowLongPtrW
     _set_window_long = _frame32.SetWindowLongPtrW
@@ -534,6 +542,10 @@ _frame32.GetMonitorInfoW.restype = wintypes.BOOL
 _frame32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
 _frame32.DefWindowProcW.restype = ctypes.c_ssize_t
 _frame32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_frame32.IsZoomed.restype = wintypes.BOOL
+_frame32.IsZoomed.argtypes = [wintypes.HWND]
+_frame32.GetDpiForWindow.restype = wintypes.UINT
+_frame32.GetDpiForWindow.argtypes = [wintypes.HWND]
 _frame32.SetWindowPos.argtypes = [
     wintypes.HWND,
     wintypes.HWND,
@@ -579,13 +591,30 @@ def _constrain_maximized(lparam: int, rects: tuple) -> None:
     info.ptMaxSize.y = work.bottom - monitor.top
 
 
+def _frame_inset(hwnd: int) -> int:
+    """Thin border width in physical pixels: 1px at 96-143 DPI, scaling up from there."""
+    dpi = _frame32.GetDpiForWindow(hwnd)
+    return max(1, dpi // 96) if dpi else 1
+
+
 def _frame_wnd_proc(hwnd: int, msg: int, wparam, lparam) -> int:
     previous = _custom_frames.get(hwnd)
     if previous is None:  # the frame was taken back down while messages were pending
         return _frame32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     if msg == _WM_NCCALCSIZE and wparam:
-        return 0  # no non-client area: the client covers the whole window
+        # No caption, but keep a thin non-client border so DWM can draw the
+        # accent-coloured window border. Maximized windows keep the full rect;
+        # their size is constrained to the work area in WM_GETMINMAXINFO below.
+        if not _frame32.IsZoomed(hwnd):
+            params = ctypes.cast(lparam, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
+            inset = _frame_inset(hwnd)
+            rc = params.rgrc[0]
+            rc.left += inset
+            rc.top += inset
+            rc.right -= inset
+            rc.bottom -= inset
+        return 0
 
     if msg == _WM_GETMINMAXINFO:
         # The default handler fills the structure in, so the override goes on top
@@ -610,9 +639,9 @@ def enable_custom_frame(hwnd: int) -> bool:
     Give a frameless window back the native resize, snap and maximize behaviour.
 
     WinForms removes the window styles along with the title bar, which is what takes
-    those away. They are restored here, and the frame is hidden instead by answering
-    WM_NCCALCSIZE with an empty non-client area, so the client covers the whole
-    window while DWM keeps drawing the rounded border and shadow.
+    those away. They are restored here, without the caption, and WM_NCCALCSIZE shrinks
+    the non-client area to a thin border, so there is no title bar or caption buttons
+    but DWM can still draw the accent-coloured border and shadow.
 
     :param hwnd: window handle to take over.
     """
